@@ -91,6 +91,12 @@ def run(args):
                             cfg_scale=args.cfg_scale,
                             step_size=args.step_size,
                             task=args.task,
+                            langevin_lik_weight=args.langevin_lik_weight,
+                            langevin_steps=args.langevin_steps,
+                            langevin_step_size=args.langevin_step_size,
+                            langevin_noise_scale=args.langevin_noise_scale,
+                            langevin_pos=args.langevin_pos,
+                            langevin_lik_loss=args.langevin_lik_loss,
                             prompt_emb=prompt_embs[i] if len(prompt_embs)>1 else prompt_embs[0],
                             null_emb=null_embs
                             )
@@ -134,6 +140,12 @@ if __name__ == "__main__":
     # solver params
     parser.add_argument('--step_size', type=float, default=15.0)
     parser.add_argument('--efficient_memory',default=False, action='store_true')
+    parser.add_argument('--langevin_steps', type=int, default=0)
+    parser.add_argument('--langevin_step_size', type=float, default=0.0)
+    parser.add_argument('--langevin_noise_scale', type=float, default=1.0)
+    parser.add_argument('--langevin_pos', type=str, default='after_dc', choices=['after_dc', 'before_dc'])
+    parser.add_argument('--langevin_lik_weight', type=float, default=0.0)
+    parser.add_argument('--langevin_lik_loss', type=str, default='normal', choices=['normal', 'meas'])
     args = parser.parse_args()
 
 
@@ -145,4 +157,3 @@ if __name__ == "__main__":
 
     # run main script
     run(args)
-

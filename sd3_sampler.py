@@ -140,7 +140,7 @@ class SD3Euler(StableDiffusion3Base):
 
         # encode text prompts
         with torch.no_grad():
-            if prompt_emb is None:
+            if prompt_emb is None or prompt_emb[0] is None:
                 prompt_emb, pooled_emb = self.encode_prompt(prompts, batch_size)
             else:
                 prompt_emb, pooled_emb = prompt_emb[0], prompt_emb[1]
@@ -194,6 +194,21 @@ class SD3Euler(StableDiffusion3Base):
 
         imgH, imgW = img_shape if img_shape is not None else (1024, 1024)
 
+        def _dc_residual(x0t: torch.Tensor) -> torch.Tensor:
+            if "sr" in task:
+                return operator.A_pinv(measurement) - operator.A_pinv(operator.A(x0t))
+            return operator.At(measurement) - operator.At(operator.A(x0t))
+
+        def _dc_loss_from_z(z_latent: torch.Tensor) -> torch.Tensor:
+            x0t = self.decode(z_latent).float()
+            residual = _dc_residual(x0t)
+            return 0.5 * torch.sum(residual.view(1, -1) ** 2)
+
+        def _meas_loss_from_z(z_latent: torch.Tensor) -> torch.Tensor:
+            x0t = self.decode(z_latent).float()
+            residual = operator.A(x0t) - measurement
+            return 0.5 * torch.sum(residual.view(1, -1) ** 2)
+
         # encode text prompts
         with torch.no_grad():
             if prompt_emb is None:
@@ -201,16 +216,16 @@ class SD3Euler(StableDiffusion3Base):
             else:
                 prompt_emb, pooled_emb = prompt_emb[0], prompt_emb[1]
 
-            prompt_emb.to(self.transformer.device)
-            pooled_emb.to(self.transformer.device)
+            prompt_emb = prompt_emb.to(self.transformer.device)
+            pooled_emb = pooled_emb.to(self.transformer.device)
 
-            if null_emb is None:
+            if null_emb is None or null_emb[0] is None:
                 null_prompt_emb, null_pooled_emb = self.encode_prompt([""], batch_size)
             else:
                 null_prompt_emb, null_pooled_emb = null_emb[0], null_emb[1]
 
-            null_prompt_emb.to(self.transformer.device)
-            null_pooled_emb.to(self.transformer.device)
+            null_prompt_emb = null_prompt_emb.to(self.transformer.device)
+            null_pooled_emb = null_pooled_emb.to(self.transformer.device)
 
         # initialize latent
         if latent is None:
@@ -264,29 +279,51 @@ class SD3FlowDPS(SD3Euler):
                img_shape: Optional[Tuple[int]]=None,
                cfg_scale: float=1.0, batch_size: int = 1,
                step_size: float=30.0,
+               langevin_lik_weight: float = 0.0,
+               langevin_steps: int = 0,
+               langevin_step_size: float = 0.0,
+               langevin_noise_scale: float = 1.0,
+               langevin_pos: str = "after_dc",
+               langevin_lik_loss: str = "normal",
+               debug_noise: bool = False,
                latent:Optional[List[torch.Tensor]]=None,
                prompt_emb:Optional[List[torch.Tensor]]=None,
                null_emb:Optional[List[torch.Tensor]]=None):
 
         imgH, imgW = img_shape if img_shape is not None else (1024, 1024)
 
+        def _dc_residual(x0t: torch.Tensor) -> torch.Tensor:
+            if "sr" in task:
+                return operator.A_pinv(measurement) - operator.A_pinv(operator.A(x0t))
+            return operator.At(measurement) - operator.At(operator.A(x0t))
+
+        def _dc_loss_from_z(z_latent: torch.Tensor) -> torch.Tensor:
+            x0t = self.decode(z_latent).float()
+            residual = _dc_residual(x0t)
+            return 0.5 * torch.sum(residual.view(1, -1) ** 2)
+
+        def _meas_loss_from_z(z_latent: torch.Tensor) -> torch.Tensor:
+            x0t = self.decode(z_latent).float()
+            residual = operator.A(x0t) - measurement
+            return 0.5 * torch.sum(residual.view(1, -1) ** 2)
+
         # encode text prompts
         with torch.no_grad():
-            if prompt_emb is None:
+            if prompt_emb is None or prompt_emb[0] is None:
                 prompt_emb, pooled_emb = self.encode_prompt(prompts, batch_size)
             else:
                 prompt_emb, pooled_emb = prompt_emb[0], prompt_emb[1]
 
-            prompt_emb.to(self.transformer.device)
-            pooled_emb.to(self.transformer.device)
+            prompt_emb = prompt_emb.to(self.transformer.device)
+            pooled_emb = pooled_emb.to(self.transformer.device)
 
-            if null_emb is None:
+            if null_emb is None or null_emb[0] is None:
                 null_prompt_emb, null_pooled_emb = self.encode_prompt([""], batch_size)
             else:
                 null_prompt_emb, null_pooled_emb = null_emb[0], null_emb[1]
 
-            null_prompt_emb.to(self.transformer.device)
-            null_pooled_emb.to(self.transformer.device)
+            null_prompt_emb = null_prompt_emb.to(self.transformer.device)
+            null_pooled_emb = null_pooled_emb.to(self.transformer.device)
 
         # initialize latent
         if latent is None:
@@ -320,9 +357,111 @@ class SD3FlowDPS(SD3Euler):
             z1t = z + (1-sigma) * (pred_null_v + cfg_scale * (pred_v-pred_null_v))
             delta = sigma - sigma_next
 
+            if langevin_steps > 0 and langevin_step_size > 0.0 and langevin_pos == "before_dc":
+                if debug_noise:
+                    z_before = z0t.detach()
+                    if hasattr(operator, "A"):
+                        dc_loss_before = _dc_loss_from_z(z_before).detach()
+                        meas_loss_before = _meas_loss_from_z(z_before).detach()
+                z_l = z0t
+                for _ in range(langevin_steps):
+                    with torch.no_grad():
+                        pred_v_l = self.predict_vector(z_l, timestep, prompt_emb, pooled_emb)
+                        if cfg_scale != 1.0:
+                            pred_null_v_l = self.predict_vector(z_l, timestep, null_prompt_emb, null_pooled_emb)
+                        else:
+                            pred_null_v_l = 0.0
+                        v_cfg = pred_null_v_l + cfg_scale * (pred_v_l - pred_null_v_l)
+                        drift = -v_cfg
+                    if langevin_lik_weight > 0.0:
+                        z_l_req = z_l.detach().requires_grad_(True)
+                        if langevin_lik_loss == "meas":
+                            dc_loss = _meas_loss_from_z(z_l_req)
+                        else:
+                            dc_loss = _dc_loss_from_z(z_l_req)
+                        grad = torch.autograd.grad(dc_loss, z_l_req)[0].to(dtype=z_l.dtype)
+                        drift = drift - langevin_lik_weight * grad
+                    with torch.no_grad():
+                        eps = torch.randn_like(z_l)
+                        z_l = z_l + langevin_step_size * drift + math.sqrt(2 * langevin_step_size) * eps * langevin_noise_scale
+                z0t = z_l
+                if debug_noise:
+                    z_after = z0t
+                    delta_norm = torch.linalg.norm((z_after - z_before).view(1, -1))
+                    print(f"[debug] Langevin (before_dc) ||z_after - z_before||: {delta_norm.item():.6f}")
+                    if hasattr(operator, "A"):
+                        dc_loss_after = _dc_loss_from_z(z_after).detach()
+                        meas_loss_after = _meas_loss_from_z(z_after).detach()
+                        print(f"[debug] Langevin (before_dc) dc_loss: {dc_loss_before.item():.6f} -> {dc_loss_after.item():.6f}")
+                        print(f"[debug] Langevin (before_dc) meas_loss: {meas_loss_before.item():.6f} -> {meas_loss_after.item():.6f}")
+                    if not torch.isfinite(z_after).all():
+                        raise ValueError("[debug] Non-finite z after Langevin (before_dc).")
+                    if hasattr(operator, "A"):
+                        with torch.no_grad():
+                            x_before = self.decode(z_before).float()
+                            x_after = self.decode(z_after).float()
+                            y_before = operator.A(x_before)
+                            y_after = operator.A(x_after)
+                            res_before = torch.linalg.norm((y_before - measurement).view(1, -1))
+                            res_after = torch.linalg.norm((y_after - measurement).view(1, -1))
+                        print(f"[debug] Langevin (before_dc) residuals: {res_before.item():.6f} -> {res_after.item():.6f}")
+                        if res_after > 10.0 * (res_before + 1e-12):
+                            print("[debug] Warning: Langevin residual exploded (before_dc).")
+
             if i < NFE:
                 z0y = self.data_consistency(z0t, operator, measurement, task=task, stepsize=step_size)
                 z0y = (1-sigma) * z0t + sigma * z0y
+
+            if langevin_steps > 0 and langevin_step_size > 0.0 and langevin_pos == "after_dc":
+                if debug_noise:
+                    z_before = z0y.detach()
+                    if hasattr(operator, "A"):
+                        dc_loss_before = _dc_loss_from_z(z_before).detach()
+                        meas_loss_before = _meas_loss_from_z(z_before).detach()
+                z_l = z0y
+                for _ in range(langevin_steps):
+                    with torch.no_grad():
+                        pred_v_l = self.predict_vector(z_l, timestep, prompt_emb, pooled_emb)
+                        if cfg_scale != 1.0:
+                            pred_null_v_l = self.predict_vector(z_l, timestep, null_prompt_emb, null_pooled_emb)
+                        else:
+                            pred_null_v_l = 0.0
+                        v_cfg = pred_null_v_l + cfg_scale * (pred_v_l - pred_null_v_l)
+                        drift = -v_cfg
+                    if langevin_lik_weight > 0.0:
+                        z_l_req = z_l.detach().requires_grad_(True)
+                        if langevin_lik_loss == "meas":
+                            dc_loss = _meas_loss_from_z(z_l_req)
+                        else:
+                            dc_loss = _dc_loss_from_z(z_l_req)
+                        grad = torch.autograd.grad(dc_loss, z_l_req)[0].to(dtype=z_l.dtype)
+                        drift = drift - langevin_lik_weight * grad
+                    with torch.no_grad():
+                        eps = torch.randn_like(z_l)
+                        z_l = z_l + langevin_step_size * drift + math.sqrt(2 * langevin_step_size) * eps * langevin_noise_scale
+                z0y = z_l
+                if debug_noise:
+                    z_after = z0y
+                    delta_norm = torch.linalg.norm((z_after - z_before).view(1, -1))
+                    print(f"[debug] Langevin (after_dc) ||z_after - z_before||: {delta_norm.item():.6f}")
+                    if hasattr(operator, "A"):
+                        dc_loss_after = _dc_loss_from_z(z_after).detach()
+                        meas_loss_after = _meas_loss_from_z(z_after).detach()
+                        print(f"[debug] Langevin (after_dc) dc_loss: {dc_loss_before.item():.6f} -> {dc_loss_after.item():.6f}")
+                        print(f"[debug] Langevin (after_dc) meas_loss: {meas_loss_before.item():.6f} -> {meas_loss_after.item():.6f}")
+                    if not torch.isfinite(z_after).all():
+                        raise ValueError("[debug] Non-finite z after Langevin (after_dc).")
+                    if hasattr(operator, "A"):
+                        with torch.no_grad():
+                            x_before = self.decode(z_before).float()
+                            x_after = self.decode(z_after).float()
+                            y_before = operator.A(x_before)
+                            y_after = operator.A(x_after)
+                            res_before = torch.linalg.norm((y_before - measurement).view(1, -1))
+                            res_after = torch.linalg.norm((y_after - measurement).view(1, -1))
+                        print(f"[debug] Langevin (after_dc) residuals: {res_before.item():.6f} -> {res_after.item():.6f}")
+                        if res_after > 10.0 * (res_before + 1e-12):
+                            print("[debug] Warning: Langevin residual exploded (after_dc).")
 
             # renoising
             noise = math.sqrt(sigma_next) * z1t + math.sqrt(1-sigma_next) * torch.randn_like(z1t)
@@ -509,4 +648,3 @@ class SD3PSLD(SD3Euler):
         with torch.no_grad():
             img = self.decode(z)
         return img
-

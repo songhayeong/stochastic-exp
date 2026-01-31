@@ -1,0 +1,17 @@
+python solve.py \
+    --task colorization \
+    --method flowdps \
+    --img_path samples/imagenet/bigbird.jpeg \
+    --prompt "a natural photo" \
+    --workdir results/langevin_colorization_bigbird \
+    --NFE 28 \
+    --cfg_scale 2.0 \
+    --img_size 768 \
+    --step_size 15.0 \
+    --langevin_steps 5 \
+    --langevin_step_size 0.001 \
+    --langevin_noise_scale 0.15 \
+    --langevin_lik_weight 0.0003 \
+    --langevin_lik_loss normal \
+    --langevin_pos after_dc \
+    --efficient_memory ;
